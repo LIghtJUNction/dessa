@@ -1,0 +1,8 @@
+/target/
+*.part
+.env
+.DS_Store
+/dist/
+__pycache__/
+*.pyc
+

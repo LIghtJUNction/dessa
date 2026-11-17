@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/LIghtJUNction/dessa/main/docs/model-manifest.schema.json",
+  "title": "Dessa model artifact manifest, version 1",
+  "description": "Structural schema for a trusted model artifact manifest. Runtime validation additionally checks URL hosts, portable filenames, case-conflicting or overlapping paths, UTF-8 byte limits, and the complete document's 1 MiB limit.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "model_id", "revision", "license", "source_url", "files"],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "model_id": {
+      "$ref": "#/$defs/label",
+      "description": "Publisher's model identifier. Runtime limit: 256 UTF-8 bytes."
+    },
+    "revision": {
+      "$ref": "#/$defs/label",
+      "description": "Identifiable model revision. Runtime limit: 256 UTF-8 bytes."
+    },
+    "license": {
+      "$ref": "#/$defs/label",
+      "description": "Declared model license or access terms. The declaration is recorded without validating legal terms."
+    },
+    "source_url": {
+      "$ref": "#/$defs/url",
+      "description": "Publisher or project provenance URL."
+    },
+    "files": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4096,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "url", "size", "sha256"],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024,
+            "pattern": "^(?!/)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*[\\\\:<>\"|?*\\u0000-\\u001f\\u007f-\\u009f])(?!.*(?:^|/)[^/]*[. ](?:/|$))[^/]+(?:/[^/]+)*$",
+            "description": "Portable relative file path, at most 1024 UTF-8 bytes. Runtime also rejects Windows device names, duplicate paths without case distinctions, and file/directory path conflicts."
+          },
+          "url": {
+            "$ref": "#/$defs/url"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615,
+            "description": "Exact uncompressed artifact size in bytes."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "description": "SHA-256 of the complete artifact bytes."
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "\\S"
+    },
+    "url": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https?://",
+      "description": "HTTPS URL, or HTTP only for localhost or a literal loopback IP address. Runtime rejects embedded credentials and fragments and applies the same policy to redirects."
+    }
+  }
+}
