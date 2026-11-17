@@ -1,3 +1,6 @@
+[workspace]
+resolver = "3"
+
 [package]
 name = "dessa"
 version = "0.1.0"
@@ -32,6 +35,9 @@ tower-http = { version = "0.6", features = ["limit"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+self-replace = "1.5.1"
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - run: cargo package --locked
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --all-targets
+      - run: cargo run --locked -- --help
+      - name: Verify Cargo installation and CLI uninstall
+        shell: python
+        run: |
+          import os, pathlib, subprocess, sys, tempfile
+          root = pathlib.Path(tempfile.mkdtemp(prefix="dessa-install-", dir=os.environ["RUNNER_TEMP"]))
+          subprocess.run(["cargo", "install", "--path", ".", "--debug", "--locked", "--root", str(root), "--target-dir", "target"], check=True)
+          binary = root / "bin" / ("dessa.exe" if sys.platform == "win32" else "dessa")
+          subprocess.run([str(binary), "--data-dir", str(root / "data"), "status"], check=True)
+          subprocess.run([str(binary), "--data-dir", str(root / "data"), "uninstall", "--cli"], check=True)
+          assert not binary.exists(), "uninstall left the managed executable installed"
+

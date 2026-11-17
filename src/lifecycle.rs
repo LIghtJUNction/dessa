@@ -101,6 +101,8 @@ impl CliInstallation {
             "install",
             "--locked",
             "--force",
+            "--registry",
+            "crates-io",
             "--version",
             &latest.to_string(),
             "dessa",
@@ -113,6 +115,10 @@ impl CliInstallation {
     }
 
     async fn run_cargo(&self, args: &[&str]) -> Result<()> {
+        // Cargo replaces or deletes its tracked filename. On Windows, keep the
+        // running image under another name and leave an unlocked copy for Cargo.
+        #[cfg(windows)]
+        let mut image = RunningImage::prepare(&self.root.join("bin/dessa.exe"))?;
         let mut command = Command::new("cargo");
         command
             .args(args)
@@ -121,14 +127,100 @@ impl CliInstallation {
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        let status = command
+        let result = command
             .status()
             .await
-            .context("run Cargo; install Rust/Cargo or use your system package manager")?;
-        if !status.success() {
-            bail!("cargo {} failed with {status}", args[0]);
+            .context("run Cargo; install Rust/Cargo or use your system package manager")
+            .and_then(|status| {
+                if !status.success() {
+                    bail!("cargo {} failed with {status}", args[0]);
+                }
+                Ok(())
+            });
+        #[cfg(windows)]
+        {
+            match result {
+                Ok(()) => image.finish(),
+                Err(error) => {
+                    if let Err(restore_error) = image.restore() {
+                        return Err(error.context(format!(
+                            "restoring the previous CLI also failed: {restore_error:#}"
+                        )));
+                    }
+                    Err(error)
+                }
+            }
         }
+        #[cfg(not(windows))]
+        result
+    }
+}
+
+#[cfg(any(windows, test))]
+struct RunningImage {
+    original: PathBuf,
+    retired: PathBuf,
+    restore_on_drop: bool,
+}
+
+#[cfg(any(windows, test))]
+impl RunningImage {
+    fn prepare(original: &Path) -> Result<Self> {
+        let retired =
+            original.with_file_name(format!(".dessa-{}.retired.exe", uuid::Uuid::new_v4()));
+        std::fs::rename(original, &retired).context("move the running CLI aside for Cargo")?;
+        let mut image = Self {
+            original: original.to_owned(),
+            retired,
+            restore_on_drop: true,
+        };
+        // An actual copy keeps the CLI usable while an update compiles. Cargo
+        // uninstall also requires all receipt-owned filenames to exist.
+        if let Err(error) = std::fs::copy(&image.retired, &image.original) {
+            let error = anyhow::Error::new(error).context("copy the current CLI for Cargo");
+            if let Err(restore_error) = image.restore() {
+                return Err(error.context(format!(
+                    "restoring the previous CLI also failed: {restore_error:#}"
+                )));
+            }
+            return Err(error);
+        }
+        Ok(image)
+    }
+
+    fn restore(&mut self) -> Result<()> {
+        if !self.restore_on_drop {
+            return Ok(());
+        }
+        match std::fs::remove_file(&self.original) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("remove unsuccessful CLI replacement"),
+        }
+        std::fs::rename(&self.retired, &self.original)
+            .context("restore the previous CLI executable")?;
+        self.restore_on_drop = false;
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn finish(mut self) -> Result<()> {
+        // Cargo's operation and its receipts are already complete. A cleanup
+        // failure must never put the retired executable back into that state.
+        self.restore_on_drop = false;
+        self_replace::self_delete_at(&self.retired)
+            .context("Cargo completed successfully, but retired Windows image cleanup could not be scheduled")
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for RunningImage {
+    fn drop(&mut self) {
+        if self.restore_on_drop
+            && let Err(error) = self.restore()
+        {
+            tracing::error!(error = %error, retired = %self.retired.display(), "Failed to restore the previous CLI executable");
+        }
     }
 }
 
@@ -170,5 +262,43 @@ mod tests {
             CliInstallation::from_executable(&executable).unwrap().root,
             temp.path()
         );
+    }
+
+    #[test]
+    fn image_swap_keeps_a_copy_available_and_restores_on_drop() {
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("dessa.exe");
+        std::fs::write(&executable, b"working CLI").unwrap();
+        let image = RunningImage::prepare(&executable).unwrap();
+        let retired = image.retired.clone();
+        assert_eq!(std::fs::read(&executable).unwrap(), b"working CLI");
+        assert_eq!(std::fs::read(&retired).unwrap(), b"working CLI");
+        drop(image);
+        assert_eq!(std::fs::read(&executable).unwrap(), b"working CLI");
+        assert!(!retired.exists());
+    }
+
+    #[test]
+    fn image_swap_restores_after_failed_cargo_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("dessa.exe");
+        std::fs::write(&executable, b"previous CLI").unwrap();
+        let mut image = RunningImage::prepare(&executable).unwrap();
+        std::fs::write(&executable, b"incomplete replacement").unwrap();
+        image.restore().unwrap();
+        assert_eq!(std::fs::read(&executable).unwrap(), b"previous CLI");
+        assert!(!image.retired.exists());
+    }
+
+    #[test]
+    fn image_swap_restores_after_failed_cargo_removal() {
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("dessa.exe");
+        std::fs::write(&executable, b"previous CLI").unwrap();
+        let mut image = RunningImage::prepare(&executable).unwrap();
+        std::fs::remove_file(&executable).unwrap();
+        image.restore().unwrap();
+        assert_eq!(std::fs::read(&executable).unwrap(), b"previous CLI");
+        assert!(!image.retired.exists());
     }
 }

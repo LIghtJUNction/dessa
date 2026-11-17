@@ -14,7 +14,8 @@ cargo package --locked
 ```
 
 The CI workflow runs formatting, Clippy, package verification, and tests on Linux,
-macOS, and Windows. Engine fixtures in the tests verify transport behavior; they
+macOS, and Windows. Each platform also installs the CLI into an isolated Cargo
+root and invokes its own uninstall command. Engine fixtures in the tests verify transport behavior; they
 do not measure speech quality or demonstrate Dessa inference.
 
 ## Configure publishing once
@@ -78,6 +79,12 @@ are rejected before any removal.
 For a downloaded release executable, replace or remove it using the mechanism
 you used to install it. Model commands work independently of the executable's
 installation method.
+
+On Windows, lifecycle operations move the loaded executable aside and leave an
+unlocked copy at Cargo's tracked filename. Cargo can then update or remove that
+file and its receipts normally. A failed operation restores the original; a
+successful operation schedules the retired image for deletion after process exit.
+The command still waits for Cargo to finish before reporting success.
 
 Publishing the toolkit does not release Block's model. Update the documented
 upstream availability only after an official model artifact, license, and engine

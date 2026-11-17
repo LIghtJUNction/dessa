@@ -1,0 +1,170 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump (none publishes the current version)'
+        required: true
+        default: patch
+        type: choice
+        options: [none, patch, minor, major]
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check registry credential
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo '::error::Configure the CARGO_REGISTRY_TOKEN repository secret before releasing.'
+            exit 1
+          fi
+      - name: Apply requested version
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: python3 scripts/bump_version.py "$BUMP"
+      - name: Verify release source
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --all-targets
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+          cargo package --locked --allow-dirty
+      - name: Commit version and create tag
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          RELEASE_REF: ${{ github.ref_name }}
+        run: |
+          VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          TAG="v$VERSION"
+          if [ "$EVENT" = 'workflow_dispatch' ]; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add Cargo.toml Cargo.lock
+            if ! git diff --cached --quiet; then
+              git commit -m "chore: release $TAG"
+            fi
+            if git rev-parse "$TAG" >/dev/null 2>&1; then
+              if [ "$(git rev-list -n 1 "$TAG")" != "$(git rev-parse HEAD)" ]; then
+                echo '::error::Version tag already points to a different commit. Select a version bump.'
+                exit 1
+              fi
+            else
+              git tag "$TAG"
+            fi
+            git push --atomic origin HEAD:main "refs/tags/$TAG"
+          elif [ "$RELEASE_REF" != "$TAG" ]; then
+            echo '::error::Tag must match Cargo.toml version exactly.'
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            binary: dessa
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            binary: dessa
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: dessa.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --all-targets --target ${{ matrix.target }}
+      - name: Verify native CLI uninstall
+        shell: python
+        run: |
+          import os, pathlib, subprocess, sys, tempfile
+          root = pathlib.Path(tempfile.mkdtemp(prefix="dessa-install-", dir=os.environ["RUNNER_TEMP"]))
+          subprocess.run(["cargo", "install", "--path", ".", "--debug", "--locked", "--root", str(root), "--target-dir", "target"], check=True)
+          binary = root / "bin" / ("dessa.exe" if sys.platform == "win32" else "dessa")
+          subprocess.run([str(binary), "--data-dir", str(root / "data"), "uninstall", "--cli"], check=True)
+          assert not binary.exists(), "uninstall left the managed executable installed"
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Package executable and checksums
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TARGET: ${{ matrix.target }}
+          RELEASE_BINARY: ${{ matrix.binary }}
+        run: python scripts/package_release.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Publish crate
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: python3 scripts/publish_crate.py
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* --verify-tag --generate-notes
+          fi
+
